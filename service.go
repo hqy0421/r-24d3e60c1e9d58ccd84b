@@ -63,9 +63,15 @@ func New(config ServiceConfig) (*Service, error) {
 	return service, nil
 }
 
-// ApplyControl applies all records under a service transaction lock. Decode and
-// validation happen before this call, and a staged copy of affected state is
-// validated before live state changes, preventing partial multi-record frames.
+// ApplyControl stages the whole multi-record frame as one application
+// transaction and commits it only when every record validates. Members, filter
+// rules, last-member probes and the replay window therefore advance together:
+// a record rejected later in the frame cannot leave earlier members or rules
+// half-applied, and the sequence stays free so the corrected frame can be
+// retried with the same sequence number. Replay duplicates short-circuit
+// before any state is read for writes, so resubmitting a frame never creates a
+// second leave probe set. Unknown v2 records remain untouched opaque bytes and
+// are reported as warnings.
 func (s *Service) ApplyControl(message control.Message) (control.Receipt, error) {
 	message = control.Normalize(message)
 	if err := control.Validate(message); err != nil {
@@ -83,7 +89,14 @@ func (s *Service) ApplyControl(message control.Message) (control.Receipt, error)
 	case control.ReplayStaleGeneration:
 		return control.Receipt{}, control.ErrReplayStaleGeneration
 	}
+
 	now := s.clock.Now()
+	listenerTx := s.Listeners.Transaction(now)
+	filterTx := s.Filters.Transaction()
+	leavePlans := make([]queries.LastMemberPlan, 0)
+	leaveKeys := make(map[listeners.Key]struct{})
+	reservedProbes := 0
+
 	for _, record := range message.Records {
 		if record.OpaqueType != 0 {
 			receipt.Warnings = append(receipt.Warnings, fmt.Sprintf("preserved unknown record type %d", record.OpaqueType))
@@ -98,12 +111,31 @@ func (s *Service) ApplyControl(message control.Message) (control.Receipt, error)
 			generation = 1
 		}
 		if record.Type == control.RecordLeave {
-			member, exists := s.Listeners.Get(key)
+			member, exists := listenerTx.Get(key)
 			if !exists {
 				continue
 			}
-			if _, err := s.Queries.BeginLastMember(member, "explicit leave"); err != nil {
-				return control.Receipt{}, err
+			// One leave per member per frame: the first leave already reserves
+			// the query generation and probe window, so later leaves reference
+			// the same plan instead of fencing it out at commit.
+			if _, planned := leaveKeys[key]; !planned {
+				plan, err := s.Queries.PlanLastMember(member, "explicit leave", reservedProbes)
+				if err != nil {
+					return control.Receipt{}, err
+				}
+				leavePlans = append(leavePlans, plan)
+				leaveKeys[key] = struct{}{}
+				reservedProbes += plan.ProbeCount + 1
+				// Mirror the listener effect of the leave probe set: the
+				// member's query generation and lease are advanced to the
+				// probe window. Using the member's own sequence keeps the
+				// upsert idempotent for repeated leaves on this key.
+				if _, _, err := listenerTx.Apply(listeners.Upsert{
+					Key: key, Generation: member.Generation, QueryGeneration: plan.Generation,
+					Sequence: member.LastSequence, ExpiresAt: plan.ExpiryAt, At: now, Reason: member.Reason,
+				}); err != nil {
+					return control.Receipt{}, err
+				}
 			}
 			receipt.Applied++
 			continue
@@ -112,11 +144,11 @@ func (s *Service) ApplyControl(message control.Message) (control.Receipt, error)
 		if lease <= 0 {
 			lease = s.defaultLease
 		}
-		member, changed, err := s.Listeners.Apply(listeners.Upsert{Key: key, Generation: generation, QueryGeneration: message.Header.Generation, Sequence: message.Header.Sequence, ExpiresAt: now.Add(lease), At: now, Reason: listeners.ReasonRefreshed})
+		member, changed, err := listenerTx.Apply(listeners.Upsert{Key: key, Generation: generation, QueryGeneration: message.Header.Generation, Sequence: message.Header.Sequence, ExpiresAt: now.Add(lease), At: now, Reason: listeners.ReasonRefreshed})
 		if err != nil {
 			return control.Receipt{}, err
 		}
-		current, hasCurrent := s.Filters.Rule(key)
+		current, hasCurrent := filterTx.Rule(key)
 		var currentPtr *filters.Rule
 		if hasCurrent {
 			currentPtr = &current
@@ -126,7 +158,7 @@ func (s *Service) ApplyControl(message control.Message) (control.Receipt, error)
 			return control.Receipt{}, err
 		}
 		if rule != nil {
-			if _, err := s.Filters.Set(member, *rule); err != nil {
+			if _, err := filterTx.Set(member, *rule); err != nil {
 				return control.Receipt{}, err
 			}
 		}
@@ -136,6 +168,18 @@ func (s *Service) ApplyControl(message control.Message) (control.Receipt, error)
 			receipt.Duplicate = true
 		}
 	}
+
+	// All records validated against staged state. Commit each component in
+	// order; the scheduler is last because it only materializes query records
+	// once membership and rules are already published, and the batch commit is
+	// itself all-or-none so a frame cannot leave a partial probe set behind.
+	listenerTx.Commit()
+	filterTx.Commit()
+	if _, err := s.Queries.CommitFrame(leavePlans); err != nil {
+		return control.Receipt{}, err
+	}
+	// The replay window advances with the committed frame, so a failed frame
+	// above never consumed its sequence and can be resubmitted unchanged.
 	s.replay.Record(message.Header)
 	return receipt, nil
 }

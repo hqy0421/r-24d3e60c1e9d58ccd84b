@@ -98,48 +98,24 @@ func (s *Scheduler) BeginGroup(interfaceName string, group netip.Addr, responseW
 }
 
 func (s *Scheduler) BeginLastMember(member listeners.Member, cause string) ([]Query, error) {
-	s.mu.Lock()
-	if len(s.byID)+s.config.LastMemberCount+1 > s.config.MaxOutstanding {
-		s.mu.Unlock()
-		return nil, errors.New("query outstanding limit exceeded")
-	}
-	scope := memberScope(member.Key)
-	s.generations[scope]++
-	generation := s.generations[scope]
-	now := s.clock.Now()
-	expiryAt := now.Add(time.Duration(s.config.LastMemberCount) * s.config.LastMemberInterval)
-	queries := make([]Query, 0, s.config.LastMemberCount)
-	for attempt := 1; attempt <= s.config.LastMemberCount; attempt++ {
-		query, err := s.scheduleLocked(Query{
-			Kind: KindLastMember, Interface: member.Key.Interface, Group: member.Key.Group,
-			Receiver: member.Key.Receiver, Generation: generation, Attempt: attempt,
-			DueAt:    now.Add(time.Duration(attempt-1) * s.config.LastMemberInterval),
-			Deadline: expiryAt,
-			Cause:    cause, MemberFence: member.Generation,
-		})
-		if err != nil {
-			s.mu.Unlock()
-			return nil, err
-		}
-		queries = append(queries, query)
-	}
-	_, err := s.scheduleLocked(Query{
-		Kind: kindExpiry, Interface: member.Key.Interface, Group: member.Key.Group,
-		Receiver: member.Key.Receiver, Generation: generation, Attempt: s.config.LastMemberCount + 1,
-		DueAt:    expiryAt,
-		Deadline: expiryAt,
-		Cause:    cause, MemberFence: member.Generation,
-	})
-	s.mu.Unlock()
+	plan, err := s.PlanLastMember(member, cause, 0)
 	if err != nil {
 		return nil, err
 	}
-	member.QueryGeneration = generation
-	member.LastChangedAt = now
-	if _, _, err := s.listeners.Apply(listeners.Upsert{Key: member.Key, Generation: member.Generation, QueryGeneration: generation, Sequence: member.LastSequence, ExpiresAt: expiryAt, At: now, Reason: member.Reason}); err != nil {
+	created, err := s.CommitLastMember(plan)
+	if err != nil {
 		return nil, err
 	}
-	return queries, nil
+	// Standalone callers still rely on the scheduler extending the member to
+	// the probe window. The service transaction path stages this same upsert
+	// itself rather than calling BeginLastMember.
+	if _, _, err := s.listeners.Apply(listeners.Upsert{
+		Key: member.Key, Generation: plan.MemberFence, QueryGeneration: plan.Generation,
+		Sequence: plan.MemberSequence, ExpiresAt: plan.ExpiryAt, At: plan.Now, Reason: plan.MemberReason,
+	}); err != nil {
+		return nil, err
+	}
+	return created, nil
 }
 
 func (s *Scheduler) RequestReconcile(interfaceName string, group netip.Addr, cause string) (Query, bool, error) {

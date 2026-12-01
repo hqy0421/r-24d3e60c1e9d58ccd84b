@@ -28,19 +28,8 @@ func NewEngine() *Engine {
 }
 
 func (e *Engine) Set(member listeners.Member, rule Rule) (bool, error) {
-	if rule.Key != member.Key {
-		return false, errors.New("filter key differs from member key")
-	}
-	if rule.Mode != ModeInclude && rule.Mode != ModeExclude {
-		return false, errors.New("unknown source filter mode")
-	}
-	if rule.MemberGeneration != member.Generation || rule.QueryGeneration < member.QueryGeneration {
-		return false, ErrMemberGeneration
-	}
-	for _, source := range rule.Sources {
-		if !source.IsValid() || source.IsMulticast() || source.IsUnspecified() {
-			return false, fmt.Errorf("invalid filter source %s", source)
-		}
+	if err := validateRuleAgainst(member, rule); err != nil {
+		return false, err
 	}
 	rule.Sources = normalizeSources(rule.Sources)
 	if rule.ChangedAt.IsZero() {
@@ -61,6 +50,26 @@ func (e *Engine) Set(member listeners.Member, rule Rule) (bool, error) {
 	}
 	e.rules[rule.Key] = CloneRule(rule)
 	return true, nil
+}
+
+// validateRuleAgainst holds the key/mode/generation/source checks shared by the
+// live engine and staged rule transactions.
+func validateRuleAgainst(member listeners.Member, rule Rule) error {
+	if rule.Key != member.Key {
+		return errors.New("filter key differs from member key")
+	}
+	if rule.Mode != ModeInclude && rule.Mode != ModeExclude {
+		return errors.New("unknown source filter mode")
+	}
+	if rule.MemberGeneration != member.Generation || rule.QueryGeneration < member.QueryGeneration {
+		return ErrMemberGeneration
+	}
+	for _, source := range rule.Sources {
+		if !source.IsValid() || source.IsMulticast() || source.IsUnspecified() {
+			return fmt.Errorf("invalid filter source %s", source)
+		}
+	}
+	return nil
 }
 
 func (e *Engine) Remove(key listeners.Key, generation uint64) bool {
